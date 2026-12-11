@@ -490,12 +490,7 @@ class Window(Gtk.ApplicationWindow):
             if self.filtered.get_item(index).marked:
                 self.follow.set_active(False)
                 self.selection.select_item(index, True)
-                if hasattr(self.view, "scroll_to"):
-                    self.view.scroll_to(index, None, Gtk.ListScrollFlags.FOCUS, None)
-                else:
-                    adjustment = self.scroller.get_vadjustment()
-                    adjustment.set_value(adjustment.get_upper() * index / count
-                                         - adjustment.get_page_size() / 2)
+                self.scroll_to_index(index, focus=True)
                 return
 
     def refresh_chips(self):
@@ -538,10 +533,46 @@ class Window(Gtk.ApplicationWindow):
         self.filter.min_level = LEVELS[self.level.get_selected()]
         self.filter.text = self.search.get_text().strip()
         self.filter.crashes_only = self.crashes.get_active()
+        following = self.follow.get_active()
+        anchor = None if following else self.top_time()
         self.custom_filter.changed(Gtk.FilterChange.DIFFERENT)
         self.update_status()
-        if self.follow.get_active():
+        if following:
             self.scroll_end()
+            # Rows are laid out after the filter settles, so scroll once more then.
+            GLib.timeout_add(100, lambda: self.scroll_end())
+        elif anchor:
+            GLib.idle_add(self.scroll_to_time, anchor)
+
+    def top_time(self):
+        adjustment = self.scroller.get_vadjustment()
+        count, upper = self.filtered.get_n_items(), adjustment.get_upper()
+        if not count or not upper:
+            return None
+        index = min(count - 1, int(adjustment.get_value() / upper * count))
+        return self.filtered.get_item(index).line.time
+
+    def scroll_to_time(self, time_text):
+        # Lines are in time order, so bisect for the first one at or after the old top line.
+        low, high = 0, self.filtered.get_n_items()
+        while low < high:
+            middle = (low + high) // 2
+            if self.filtered.get_item(middle).line.time < time_text:
+                low = middle + 1
+            else:
+                high = middle
+        if self.filtered.get_n_items():
+            self.scroll_to_index(min(low, self.filtered.get_n_items() - 1))
+
+    def scroll_to_index(self, index, focus=False):
+        if hasattr(self.view, "scroll_to"):
+            flags = Gtk.ListScrollFlags.FOCUS if focus else Gtk.ListScrollFlags.NONE
+            self.view.scroll_to(index, None, flags, None)
+        else:
+            adjustment = self.scroller.get_vadjustment()
+            count = self.filtered.get_n_items()
+            adjustment.set_value(adjustment.get_upper() * index / count
+                                 - adjustment.get_page_size() / 2)
 
     def on_app_selected(self):
         if self.updating:
