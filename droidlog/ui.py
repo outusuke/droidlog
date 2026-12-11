@@ -476,12 +476,20 @@ class Window(Gtk.ApplicationWindow):
             return
         self.connection = ""
         process = self.stream
+        with_uid = self.with_uid
 
         def read():
+            parsed = unparsed = 0
             for text in process.stdout:
                 line = parse_line(text)
                 if line:
+                    parsed += 1
                     self.lines.put((stream_id, line))
+                elif with_uid and not parsed and not text.startswith("---"):
+                    unparsed += 1
+                    # Output we can't read; ending the stream retries without -v uid.
+                    if unparsed == 20:
+                        process.terminate()
             self.lines.put((stream_id, None))
 
         threading.Thread(target=read, daemon=True).start()

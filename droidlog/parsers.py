@@ -30,9 +30,19 @@ class LogLine:
         return f"{self.time} {self.pid:5} {self.tid:5} {self.level} {self.tag}: {self.message}"
 
 
-# With -v uid, logcat puts "10300:" (or a short user name like "root:") before the pid.
-_LINE = re.compile(r"(\d\d-\d\d \d\d:\d\d:\d\d\.\d+)\s+(?:(\S+):\s*)?(\d+)\s+(\d+)\s+"
+# With -v uid the uid (10300, u0_a300 or root, colon optional) comes before the pid.
+_LINE = re.compile(r"(\d\d-\d\d \d\d:\d\d:\d\d\.\d+)\s+(?:([^\s:]+):?\s+)?(\d+)\s+(\d+)\s+"
                    r"([VDIWEFA])\s+(.*?)\s*:(?: (.*))?$")
+
+
+def _uid(text):
+    if not text:
+        return None
+    if text.isdigit():
+        return int(text)
+    # Some builds print app uids by name: u0_a300 is 10300.
+    named = re.fullmatch(r"u(\d+)_a(\d+)", text)
+    return int(named[1]) * 100000 + 10000 + int(named[2]) if named else None
 
 
 def parse_line(text):
@@ -42,8 +52,8 @@ def parse_line(text):
         return None
     # "A" is assert, which Android shows as fatal.
     level = "F" if match[5] == "A" else match[5]
-    uid = int(match[2]) if match[2] and match[2].isdigit() else None
-    return LogLine(match[1], int(match[3]), int(match[4]), level, match[6], match[7] or "", uid)
+    return LogLine(match[1], int(match[3]), int(match[4]), level, match[6], match[7] or "",
+                   _uid(match[2]))
 
 
 def parse_packages(text):

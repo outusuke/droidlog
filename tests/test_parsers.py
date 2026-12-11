@@ -63,6 +63,15 @@ def test_uid_column_from_logcat_v_uid():
     assert (system.uid, system.pid) == (None, 812)
 
 
+def test_uid_column_without_colon_or_as_a_name():
+    plain = p.parse_line("12-11 09:28:00.123 10300  11473 11480 I hass: up")
+    named = p.parse_line("12-11 09:28:00.123  u0_a300  11473 11480 I hass: up")
+    system = p.parse_line("12-11 09:28:00.123  1000   812   812 I lmkd: reaping")
+    assert (plain.uid, plain.pid, plain.tid) == (10300, 11473, 11480)
+    assert (named.uid, named.pid, named.tag) == (10300, 11473, "hass")
+    assert (system.uid, system.pid) == (1000, 812)
+
+
 def test_installed_packages():
     text = ("package:com.termux uid:10300\npackage:com.termux.api uid:10300\n"
             "package:android uid:1000\n")
