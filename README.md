@@ -14,8 +14,9 @@ A GTK4 logcat viewer for the PC, in the spirit of LogFox. It streams the phone's
   `pid`, `tid`, `uid` and `level`; operators are `==`, `!=`, `contains`, `matches` (or `~`) and
   `>`, `>=`, `<`, `<=` for numbers and level. A bare word searches tag, message and app.
 - **Hide** lines with Ctrl+D or right-click, hide everything with a tag, app, PID or message,
-  or pick *Apply as filter* (selected, not selected, and/or) as in Wireshark. Hide rules and
-  the hidden-line count show as chips under the filter bar; click one to undo it.
+  or pick *Apply as filter* (selected, not selected, and/or) as in Wireshark. These write the
+  expression into the filter bar, where you can edit or clear it. Lines hidden with Ctrl+D are
+  counted in a chip under the bar; click it to bring them back.
 - **Mark** lines with Ctrl+M and jump between them with Ctrl+Shift+N and Ctrl+Shift+B.
   **Colorize** all lines with a tag, app, PID or message from the right-click menu.
 - **Crashes** shows only Java crashes, native crashes, ANRs and fatal lines.

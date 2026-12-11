@@ -122,7 +122,6 @@ class Window(Gtk.ApplicationWindow):
         self.updating = False
         self.connection = ""
         self.app_choices = [None]
-        self.hide_rules = []
         self.color_rules = []
         self.hidden_count = 0
         # Cleared if this phone's logcat rejects "-v uid" (older than Android 7).
@@ -394,7 +393,7 @@ class Window(Gtk.ApplicationWindow):
                 add(part, name, lambda t=test, j=join, n=negate: self.apply_as_filter(t, j, n))
         hide, color = submenu(rules, "Hide all lines with"), submenu(rules, "Colorize lines with")
         for name, test in fields:
-            add(hide, name, lambda t=test: self.add_hide(t))
+            add(hide, name, lambda t=test: self.apply_as_filter(t, "&&", True))
             add(color, name, lambda t=test: self.add_color(t))
 
         popover = Gtk.PopoverMenu.new_from_model(menu)
@@ -432,19 +431,6 @@ class Window(Gtk.ApplicationWindow):
         current = self.expression.get_text().strip()
         self.expression.set_text(f"({current}) {join} {clause}" if join and current else clause)
         self.apply_expression()
-
-    def add_hide(self, test):
-        if all(test != text for text, _ in self.hide_rules):
-            self.hide_rules.append((test, compile_expression(test)))
-            self.filter.hide = [rule for _, rule in self.hide_rules]
-            self.refresh_chips()
-            self.apply_filter()
-
-    def remove_hide(self, test):
-        self.hide_rules = [rule for rule in self.hide_rules if rule[0] != test]
-        self.filter.hide = [rule for _, rule in self.hide_rules]
-        self.refresh_chips()
-        self.apply_filter()
 
     def add_color(self, test):
         if all(test != text for text, _ in self.color_rules):
@@ -520,8 +506,6 @@ class Window(Gtk.ApplicationWindow):
         chips = []
         if self.hidden_count:
             chips.append((f"{self.hidden_count:,} hidden lines", None, self.unhide_all))
-        for text, _ in self.hide_rules:
-            chips.append((f"Hide {text}", None, lambda t=text: self.remove_hide(t)))
         for number, (text, _) in enumerate(self.color_rules):
             chips.append((f"Color {text}", number % COLORS, lambda t=text: self.remove_color(t)))
         for title, color, remove in chips:

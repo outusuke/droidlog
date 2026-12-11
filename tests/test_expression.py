@@ -37,6 +37,7 @@ def test_app_pid_and_negation():
     assert run('app == "com.termux"', termux)
     assert run('!(app == "com.termux")', "500 500 I Tag: hi")
     assert run("pid >= 2000 and not tag == Other", termux)
+    assert run('!tag == "Other"', termux) and not run('!tag == "Tag"', termux)
     assert run("pid == 2214 || pid == 1", termux)
 
 
@@ -58,10 +59,10 @@ def test_mistakes_raise(bad):
         compile_expression(bad)
 
 
-def test_filter_applies_expression_and_hide_rules():
+def test_filter_applies_the_expression():
     only = Filter(expression=compile_expression('tag == "Wifi"'))
     assert only.matches(line("500 500 I Wifi: x"), apps())
     assert not only.matches(line("500 500 I Other: x"), apps())
-    hidden = Filter(hide=[compile_expression("app == logd")])
+    hidden = Filter(expression=compile_expression("!(app == logd)"))
     assert not hidden.matches(line("500 500 I Wifi: x"), apps())
     assert hidden.matches(line("2214 2214 I Wifi: x"), apps())

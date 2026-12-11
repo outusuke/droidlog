@@ -1,6 +1,6 @@
 """What the UI filters on, kept free of GTK so it can be tested."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 from .parsers import LEVELS, uid_owner
 
@@ -64,7 +64,6 @@ class Filter:
     text: str = ""
     crashes_only: bool = False
     expression: object = None
-    hide: list = field(default_factory=list)
 
     def matches(self, line, apps):
         if LEVELS.index(line.level) < LEVELS.index(self.min_level):
@@ -74,8 +73,6 @@ class Filter:
         if self.app and apps.app_of(line) != self.app:
             return False
         if self.expression and not self.expression(line, apps):
-            return False
-        if any(test(line, apps) for test in self.hide):
             return False
         if not self.text:
             return True
