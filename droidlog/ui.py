@@ -14,6 +14,7 @@ except (ValueError, ImportError):
     Adw = None
 
 from .adb import Adb, AdbError, AdbNotFound  # noqa: E402
+from .expression import ExpressionError, compile_expression, quote  # noqa: E402
 from .model import AppMap, Filter  # noqa: E402
 from .parsers import LEVEL_NAMES, LEVELS, parse_line  # noqa: E402
 
@@ -23,6 +24,11 @@ DRAIN_MS = 100
 DRAIN_BATCH = 5000
 PS_SECONDS = 5
 RETRY_SECONDS = 2
+COLORS = 6
+EXPRESSION_HELP = ("Fields: tag, msg, app, text, pid, tid, uid, level\n"
+                   "Operators: == != contains matches (or ~), and > >= < <= for numbers and "
+                   "level\nCombine with && || ! and parentheses. A bare word searches tag, "
+                   "message and app.")
 
 CSS = """
 .log { font-family: monospace; }
@@ -32,13 +38,24 @@ CSS = """
 .lvl-E { color: #e01b24; }
 .lvl-F { color: #ffffff; background: #c01c28; }
 .crash { font-weight: bold; }
+.rule-0 { background: rgba(53, 132, 228, 0.30); }
+.rule-1 { background: rgba(46, 194, 126, 0.30); }
+.rule-2 { background: rgba(245, 194, 17, 0.30); }
+.rule-3 { background: rgba(255, 120, 0, 0.30); }
+.rule-4 { background: rgba(145, 65, 172, 0.30); }
+.rule-5 { background: rgba(153, 193, 241, 0.30); }
+.marked { background: rgba(229, 165, 10, 0.60); }
 """
 
 
 class LogItem(GObject.Object):
+    marked = GObject.Property(type=bool, default=False)
+    color = GObject.Property(type=int, default=-1)
+
     def __init__(self, line):
         super().__init__()
         self.line = line
+        self.hidden = False
 
 
 def descendants(widget):
@@ -105,6 +122,9 @@ class Window(Gtk.ApplicationWindow):
         self.updating = False
         self.connection = ""
         self.app_choices = [None]
+        self.hide_rules = []
+        self.color_rules = []
+        self.hidden_count = 0
         # Cleared if this phone's logcat rejects "-v uid" (older than Android 7).
         self.with_uid = True
         self.stream_lines = 0
@@ -172,15 +192,30 @@ class Window(Gtk.ApplicationWindow):
         self.follow.connect("toggled", lambda *_: self.follow.get_active() and self.scroll_end())
         bar.append(self.follow)
         clear = Gtk.Button(label="Clear", tooltip_text="Clear this view; the phone keeps its log")
-        clear.connect("clicked", lambda *_: (self.store.remove_all(), self.update_status()))
+        clear.connect("clicked", lambda *_: self.clear())
         bar.append(clear)
         save = Gtk.Button(label="Save…", tooltip_text="Save the lines that match the filters")
         save.connect("clicked", lambda *_: save_text(self, self.shown_text()))
         bar.append(save)
 
+        self.expression = Gtk.Entry(
+            margin_start=8, margin_end=8, margin_bottom=6,
+            placeholder_text='Filter, e.g. tag == "Wifi" && level >= W   (Enter applies)',
+            tooltip_text=EXPRESSION_HELP)
+        self.expression.set_icon_from_icon_name(Gtk.EntryIconPosition.SECONDARY,
+                                                "edit-clear-symbolic")
+        self.expression.connect("icon-press", lambda *_: self.expression.set_text(""))
+        self.expression.connect("changed", lambda *_: self.check_expression())
+        self.expression.connect("activate", lambda *_: self.apply_expression())
+        outer.append(self.expression)
+        self.chips = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, margin_start=8,
+                                 margin_end=8, margin_bottom=6, visible=False,
+                                 max_children_per_line=12)
+        outer.append(self.chips)
+
         self.store = Gio.ListStore(item_type=LogItem)
         self.custom_filter = Gtk.CustomFilter.new(
-            lambda item: self.filter.matches(item.line, self.apps))
+            lambda item: not item.hidden and self.filter.matches(item.line, self.apps))
         self.filtered = Gtk.FilterListModel(model=self.store, filter=self.custom_filter)
         self.selection = Gtk.MultiSelection(model=self.filtered)
         self.selection.connect("selection-changed", lambda *_: self.show_details())
@@ -234,27 +269,48 @@ class Window(Gtk.ApplicationWindow):
             text.set_ellipsize(Pango.EllipsizeMode.END)
             item.set_child(text)
 
+        watching = {}
+
         def bind(_factory, item):
-            line = item.get_item().line
+            row = item.get_item()
+            line = row.line
             text = item.get_child()
             text.set_label(value(line))
-            classes = ["log", f"lvl-{line.level}"]
-            if line.crash:
-                classes.append("crash")
-            text.set_css_classes(classes)
+
+            def style(*_):
+                classes = ["log", f"lvl-{line.level}"]
+                if line.crash:
+                    classes.append("crash")
+                if row.color >= 0:
+                    classes.append(f"rule-{row.color}")
+                if row.marked:
+                    classes.append("marked")
+                text.set_css_classes(classes)
+
+            style()
+            watching[item] = row.connect("notify", style)
+
+        def unbind(_factory, item):
+            row = item.get_item()
+            if row and item in watching:
+                row.disconnect(watching.pop(item))
 
         factory.connect("setup", setup)
         factory.connect("bind", bind)
+        factory.connect("unbind", unbind)
         return factory
 
-    def selected_lines(self):
+    def selected_items(self):
         found = []
         selected = self.selection.get_selection()
         for index in range(selected.get_size()):
             item = self.filtered.get_item(selected.get_nth(index))
             if item:
-                found.append(item.line)
+                found.append(item)
         return found
+
+    def selected_lines(self):
+        return [item.line for item in self.selected_items()]
 
     def copy_selected(self):
         lines = self.selected_lines()
@@ -262,37 +318,225 @@ class Window(Gtk.ApplicationWindow):
             self.get_clipboard().set("\n".join(line.text() for line in lines) + "\n")
 
     def on_key(self, _controller, keyval, _code, state):
-        if state & Gdk.ModifierType.CONTROL_MASK and keyval in (Gdk.KEY_c, Gdk.KEY_C):
+        if not state & Gdk.ModifierType.CONTROL_MASK:
+            return False
+        shift = state & Gdk.ModifierType.SHIFT_MASK
+        if keyval in (Gdk.KEY_c, Gdk.KEY_C):
             self.copy_selected()
-            return True
-        return False
+        elif keyval in (Gdk.KEY_d, Gdk.KEY_D):
+            self.hide_selected()
+        elif keyval in (Gdk.KEY_m, Gdk.KEY_M):
+            self.toggle_mark()
+        elif shift and keyval in (Gdk.KEY_n, Gdk.KEY_N):
+            self.jump_mark(1)
+        elif shift and keyval in (Gdk.KEY_b, Gdk.KEY_B):
+            self.jump_mark(-1)
+        else:
+            return False
+        return True
 
     def show_menu(self, x, y):
         lines = self.selected_lines()
         if not lines:
             return
-        popover = Gtk.Popover(has_arrow=False)
+        first, count = lines[0], len(lines)
+        plural = "s" if count > 1 else ""
+        menu, group = Gio.Menu(), Gio.SimpleActionGroup()
+
+        def add(parent, title, function):
+            name = f"item{len(group.list_actions())}"
+            action = Gio.SimpleAction.new(name, None)
+            action.connect("activate", lambda *_: function())
+            group.add_action(action)
+            parent.append(title.replace("_", "__"), f"log.{name}")
+
+        def submenu(parent, title):
+            child = Gio.Menu()
+            parent.append_submenu(title, child)
+            return child
+
+        def section():
+            child = Gio.Menu()
+            menu.append_section(None, child)
+            return child
+
+        basics = section()
+        add(basics, f"Copy {count} line{plural}", self.copy_selected)
+        app = self.apps.app_of(first)
+        if app and app != self.filter.app:
+            add(basics, f"Show only {app}", lambda: self.select_app(app))
+        add(basics, f"Search for tag {first.tag}", lambda: self.search.set_text(first.tag))
+
+        rows = section()
+        add(rows, f"Hide {count} line{plural}   Ctrl+D", self.hide_selected)
+        add(rows, f"Mark or unmark {count} line{plural}   Ctrl+M", self.toggle_mark)
+        add(rows, "Next mark   Ctrl+Shift+N", lambda: self.jump_mark(1))
+        add(rows, "Previous mark   Ctrl+Shift+B", lambda: self.jump_mark(-1))
+        add(rows, "Unmark all", self.unmark_all)
+
+        who = self.apps.name(first)
+        fields = [(f"Tag {first.tag}", f"tag == {quote(first.tag)}")]
+        if who:
+            fields.append((f"App {who}", f"app == {quote(who)}"))
+        fields.append((f"PID {first.pid}", f"pid == {first.pid}"))
+        if first.message:
+            short = first.message[:40] + ("…" if len(first.message) > 40 else "")
+            fields.append((f"Message {short}", f"msg == {quote(first.message)}"))
+
+        rules = section()
+        apply = submenu(rules, "Apply as filter")
+        for title, join, negate in (
+                ("Selected", "", False), ("Not selected", "", True),
+                ("…and selected", "&&", False), ("…or selected", "||", False),
+                ("…and not selected", "&&", True), ("…or not selected", "||", True)):
+            part = submenu(apply, title)
+            for name, test in fields:
+                add(part, name, lambda t=test, j=join, n=negate: self.apply_as_filter(t, j, n))
+        hide, color = submenu(rules, "Hide all lines with"), submenu(rules, "Colorize lines with")
+        for name, test in fields:
+            add(hide, name, lambda t=test: self.add_hide(t))
+            add(color, name, lambda t=test: self.add_color(t))
+
+        popover = Gtk.PopoverMenu.new_from_model(menu)
+        popover.insert_action_group("log", group)
+        popover.set_has_arrow(False)
         popover.set_parent(self.view)
         rect = Gdk.Rectangle()
         rect.x, rect.y, rect.width, rect.height = int(x), int(y), 1, 1
         popover.set_pointing_to(rect)
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-        actions = [(f"Copy {len(lines)} line" + ("s" if len(lines) > 1 else ""),
-                    self.copy_selected)]
-        app = self.apps.app_of(lines[0])
-        if app and app != self.filter.app:
-            actions.append((f"Show only {app}", lambda: self.select_app(app)))
-        actions.append((f"Search for tag {lines[0].tag}",
-                        lambda: self.search.set_text(lines[0].tag)))
-        for title, function in actions:
-            button = Gtk.Button(label=title)
-            button.add_css_class("flat")
-            button.get_child().set_xalign(0)
-            button.connect("clicked", lambda _b, f=function: (popover.popdown(), f()))
-            box.append(button)
-        popover.set_child(box)
         popover.connect("closed", lambda p: GLib.idle_add(p.unparent))
         popover.popup()
+
+    def check_expression(self):
+        text = self.expression.get_text()
+        try:
+            compile_expression(text)
+        except ExpressionError as error:
+            self.expression.add_css_class("error")
+            self.expression.set_tooltip_text(str(error))
+            return
+        self.expression.remove_css_class("error")
+        self.expression.set_tooltip_text(EXPRESSION_HELP)
+        if not text.strip() and self.filter.expression:
+            self.apply_expression()
+
+    def apply_expression(self):
+        try:
+            self.filter.expression = compile_expression(self.expression.get_text())
+        except ExpressionError:
+            return
+        self.apply_filter()
+
+    def apply_as_filter(self, test, join, negate):
+        clause = f"!({test})" if negate else test
+        current = self.expression.get_text().strip()
+        self.expression.set_text(f"({current}) {join} {clause}" if join and current else clause)
+        self.apply_expression()
+
+    def add_hide(self, test):
+        if all(test != text for text, _ in self.hide_rules):
+            self.hide_rules.append((test, compile_expression(test)))
+            self.filter.hide = [rule for _, rule in self.hide_rules]
+            self.refresh_chips()
+            self.apply_filter()
+
+    def remove_hide(self, test):
+        self.hide_rules = [rule for rule in self.hide_rules if rule[0] != test]
+        self.filter.hide = [rule for _, rule in self.hide_rules]
+        self.refresh_chips()
+        self.apply_filter()
+
+    def add_color(self, test):
+        if all(test != text for text, _ in self.color_rules):
+            self.color_rules.append((test, compile_expression(test)))
+            self.recolor()
+            self.refresh_chips()
+
+    def remove_color(self, test):
+        self.color_rules = [rule for rule in self.color_rules if rule[0] != test]
+        self.recolor()
+        self.refresh_chips()
+
+    def color_for(self, line):
+        for number, (_, test) in enumerate(self.color_rules):
+            if test(line, self.apps):
+                return number % COLORS
+        return -1
+
+    def recolor(self):
+        for index in range(self.store.get_n_items()):
+            item = self.store.get_item(index)
+            color = self.color_for(item.line)
+            if item.color != color:
+                item.color = color
+
+    def hide_selected(self):
+        for item in self.selected_items():
+            item.hidden = True
+        self.refresh_chips()
+        self.apply_filter()
+
+    def unhide_all(self):
+        for index in range(self.store.get_n_items()):
+            self.store.get_item(index).hidden = False
+        self.refresh_chips()
+        self.apply_filter()
+
+    def toggle_mark(self):
+        items = self.selected_items()
+        mark = not all(item.marked for item in items)
+        for item in items:
+            item.marked = mark
+
+    def unmark_all(self):
+        for index in range(self.store.get_n_items()):
+            self.store.get_item(index).marked = False
+
+    def jump_mark(self, step):
+        count = self.filtered.get_n_items()
+        selected = self.selection.get_selection()
+        if not selected.get_size():
+            start = -1 if step > 0 else count
+        else:
+            start = selected.get_maximum() if step > 0 else selected.get_minimum()
+        for offset in range(1, count + 1):
+            index = (start + step * offset) % count
+            if self.filtered.get_item(index).marked:
+                self.follow.set_active(False)
+                self.selection.select_item(index, True)
+                if hasattr(self.view, "scroll_to"):
+                    self.view.scroll_to(index, None, Gtk.ListScrollFlags.FOCUS, None)
+                else:
+                    adjustment = self.scroller.get_vadjustment()
+                    adjustment.set_value(adjustment.get_upper() * index / count
+                                         - adjustment.get_page_size() / 2)
+                return
+
+    def refresh_chips(self):
+        self.hidden_count = sum(self.store.get_item(i).hidden
+                                for i in range(self.store.get_n_items()))
+        while (child := self.chips.get_first_child()):
+            self.chips.remove(child)
+        chips = []
+        if self.hidden_count:
+            chips.append((f"{self.hidden_count:,} hidden lines", None, self.unhide_all))
+        for text, _ in self.hide_rules:
+            chips.append((f"Hide {text}", None, lambda t=text: self.remove_hide(t)))
+        for number, (text, _) in enumerate(self.color_rules):
+            chips.append((f"Color {text}", number % COLORS, lambda t=text: self.remove_color(t)))
+        for title, color, remove in chips:
+            button = Gtk.Button(label=f"{title}  ✕", tooltip_text="Click to remove")
+            button.add_css_class("pill")
+            if color is not None:
+                button.add_css_class(f"rule-{color}")
+            button.connect("clicked", lambda _b, remove=remove: remove())
+            self.chips.append(button)
+        self.chips.set_visible(bool(chips))
+
+    def clear(self):
+        self.store.remove_all()
+        self.refresh_chips()
+        self.update_status()
 
     def show_details(self):
         lines = self.selected_lines()
@@ -379,7 +623,13 @@ class Window(Gtk.ApplicationWindow):
         if overflow > 0:
             # Trimmed in chunks; removing one line per new line would be slow.
             self.store.splice(0, min(self.store.get_n_items(), overflow + TRIM), [])
-        self.store.splice(self.store.get_n_items(), 0, [LogItem(line) for line in lines])
+            if self.hidden_count:
+                self.refresh_chips()
+        items = [LogItem(line) for line in lines]
+        if self.color_rules:
+            for item in items:
+                item.color = self.color_for(item.line)
+        self.store.splice(self.store.get_n_items(), 0, items)
         if self.follow.get_active():
             self.scroll_end()
 
@@ -477,7 +727,7 @@ class Window(Gtk.ApplicationWindow):
             self.serial = serial
             self.with_uid = True
             self.apps = AppMap()
-            self.store.remove_all()
+            self.clear()
             self.held = []
             self.update_apps()
             self.start_stream()

@@ -9,6 +9,15 @@ A GTK4 logcat viewer for the PC, in the spirit of LogFox. It streams the phone's
   shells and `python3`. Lines from processes that already exited still match.
 - **Level** (Verbose … Fatal), **search** across tag, message and app name. Every word must
   match; `-word` excludes lines containing it.
+- **Filter bar** takes Wireshark-style expressions, for example
+  `tag == "Wifi" && level >= W && !(app == "com.termux")`. Fields are `tag`, `msg`, `app`, `text`,
+  `pid`, `tid`, `uid` and `level`; operators are `==`, `!=`, `contains`, `matches` (or `~`) and
+  `>`, `>=`, `<`, `<=` for numbers and level. A bare word searches tag, message and app.
+- **Hide** lines with Ctrl+D or right-click, hide everything with a tag, app, PID or message,
+  or pick *Apply as filter* (selected, not selected, and/or) as in Wireshark. Hide rules and
+  the hidden-line count show as chips under the filter bar; click one to undo it.
+- **Mark** lines with Ctrl+M and jump between them with Ctrl+Shift+N and Ctrl+Shift+B.
+  **Colorize** all lines with a tag, app, PID or message from the right-click menu.
 - **Crashes** shows only Java crashes, native crashes, ANRs and fatal lines.
 - **Follow** keeps the newest line in view; scrolling up turns it off. **Pause** holds new lines
   and adds them when you resume.
