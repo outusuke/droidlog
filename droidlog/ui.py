@@ -1,0 +1,498 @@
+import queue
+import threading
+import time
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+from gi.repository import Gdk, Gio, GLib, GObject, Gtk, Pango  # noqa: E402
+
+try:
+    gi.require_version("Adw", "1")
+    from gi.repository import Adw
+except (ValueError, ImportError):
+    Adw = None
+
+from .adb import Adb, AdbError, AdbNotFound  # noqa: E402
+from .model import AppMap, Filter  # noqa: E402
+from .parsers import LEVEL_NAMES, LEVELS, parse_line  # noqa: E402
+
+MAX_LINES = 50000
+TRIM = 5000
+DRAIN_MS = 100
+DRAIN_BATCH = 5000
+PS_SECONDS = 5
+RETRY_SECONDS = 2
+
+CSS = """
+.log { font-family: monospace; }
+.lvl-V { opacity: 0.55; }
+.lvl-D { opacity: 0.75; }
+.lvl-W { color: #c88800; }
+.lvl-E { color: #e01b24; }
+.lvl-F { color: #ffffff; background: #c01c28; }
+.crash { font-weight: bold; }
+"""
+
+
+class LogItem(GObject.Object):
+    def __init__(self, line):
+        super().__init__()
+        self.line = line
+
+
+def label(text="", css=None, xalign=0):
+    widget = Gtk.Label(label=text, xalign=xalign)
+    if css:
+        widget.add_css_class(css)
+    return widget
+
+
+def save_text(window, text):
+    name = time.strftime("logcat-%Y%m%d-%H%M%S.txt")
+
+    def write(path):
+        with open(path, "w", encoding="utf-8") as file:
+            file.write(text)
+
+    # Gtk.FileDialog is GTK 4.10+; older GTK gets the deprecated chooser.
+    if hasattr(Gtk, "FileDialog"):
+        dialog = Gtk.FileDialog(initial_name=name)
+
+        def done(_dialog, result):
+            try:
+                write(dialog.save_finish(result).get_path())
+            except GLib.Error:
+                pass
+
+        dialog.save(window, None, done)
+        return
+    chooser = Gtk.FileChooserNative(transient_for=window, action=Gtk.FileChooserAction.SAVE)
+    chooser.set_current_name(name)
+
+    def response(_chooser, answer):
+        if answer == Gtk.ResponseType.ACCEPT:
+            write(chooser.get_file().get_path())
+        chooser.destroy()
+
+    chooser.connect("response", response)
+    chooser.show()
+
+
+class Window(Gtk.ApplicationWindow):
+    def __init__(self, app, adb):
+        super().__init__(application=app, title="Droid Log", default_width=1200,
+                         default_height=780)
+        self.adb = adb
+        self.apps = AppMap()
+        self.filter = Filter()
+        self.devices = []
+        self.serial = None
+        self.stream = None
+        self.stream_id = 0
+        self.lines = queue.Queue()
+        self.held = []
+        self.ps_due = 0
+        self.ps_busy = False
+        self.updating = False
+        self.connection = ""
+
+        provider = Gtk.CssProvider()
+        provider.load_from_data(CSS.encode())
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+        self.build()
+        GLib.timeout_add(DRAIN_MS, self.drain)
+        GLib.timeout_add_seconds(RETRY_SECONDS, self.poll_devices)
+        self.poll_devices()
+        self.connect("close-request", lambda *_: self.stop_stream())
+
+    def build(self):
+        header = Gtk.HeaderBar()
+        self.set_titlebar(header)
+        self.device_names = Gtk.StringList()
+        self.device_dropdown = Gtk.DropDown(model=self.device_names)
+        self.device_dropdown.connect("notify::selected", lambda *_: self.on_device_selected())
+        header.pack_start(self.device_dropdown)
+        self.pause = Gtk.ToggleButton(label="Pause", tooltip_text="Stop adding new lines; "
+                                      "they are kept and added on resume")
+        self.pause.connect("toggled", lambda *_: self.on_pause())
+        header.pack_end(self.pause)
+
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.set_child(outer)
+
+        bar = Gtk.Box(spacing=6, margin_start=8, margin_end=8, margin_top=8, margin_bottom=6)
+        outer.append(bar)
+        self.app_names = Gtk.StringList.new(["All apps"])
+        self.app_dropdown = Gtk.DropDown(model=self.app_names, enable_search=True,
+                                         tooltip_text="Apps include processes they started, "
+                                         "like Termux's shells")
+        self.app_dropdown.set_expression(
+            Gtk.PropertyExpression.new(Gtk.StringObject, None, "string"))
+        self.app_dropdown.connect("notify::selected", lambda *_: self.on_app_selected())
+        bar.append(self.app_dropdown)
+        self.level = Gtk.DropDown.new_from_strings(
+            [f"{LEVEL_NAMES[level]} and up" if level != "F" else "Fatal only"
+             for level in LEVELS])
+        self.level.connect("notify::selected", lambda *_: self.apply_filter())
+        bar.append(self.level)
+        self.search = Gtk.SearchEntry(
+            hexpand=True, placeholder_text="Search tag, message or app  (-word excludes)")
+        self.search.connect("search-changed", lambda *_: self.apply_filter())
+        bar.append(self.search)
+        self.crashes = Gtk.ToggleButton(label="Crashes",
+                                        tooltip_text="Only crash, ANR and fatal lines")
+        self.crashes.connect("toggled", lambda *_: self.apply_filter())
+        bar.append(self.crashes)
+        self.follow = Gtk.ToggleButton(label="Follow", active=True,
+                                       tooltip_text="Keep the newest line in view")
+        self.follow.connect("toggled", lambda *_: self.follow.get_active() and self.scroll_end())
+        bar.append(self.follow)
+        clear = Gtk.Button(label="Clear", tooltip_text="Clear this view; the phone keeps its log")
+        clear.connect("clicked", lambda *_: (self.store.remove_all(), self.update_status()))
+        bar.append(clear)
+        save = Gtk.Button(label="Save…", tooltip_text="Save the lines that match the filters")
+        save.connect("clicked", lambda *_: save_text(self, self.shown_text()))
+        bar.append(save)
+
+        self.store = Gio.ListStore(item_type=LogItem)
+        self.custom_filter = Gtk.CustomFilter.new(
+            lambda item: self.filter.matches(item.line, self.apps))
+        self.filtered = Gtk.FilterListModel(model=self.store, filter=self.custom_filter)
+        self.selection = Gtk.MultiSelection(model=self.filtered)
+        self.selection.connect("selection-changed", lambda *_: self.show_details())
+        self.view = Gtk.ColumnView(model=self.selection, show_row_separators=False,
+                                   reorderable=False)
+        self.view.add_css_class("data-table")
+        for title, value, expand in (
+                ("Time", lambda line: line.time[6:], False),
+                ("App", lambda line: self.apps.name(line.pid) or str(line.pid), False),
+                ("PID", lambda line: str(line.pid), False),
+                ("Level", lambda line: line.level, False),
+                ("Tag", lambda line: line.tag, False),
+                ("Message", lambda line: line.message, True)):
+            column = Gtk.ColumnViewColumn(title=title, factory=self.factory(value),
+                                          expand=expand, resizable=True)
+            if title in ("App", "Tag"):
+                column.set_fixed_width(180)
+            self.view.append_column(column)
+        menu = Gtk.GestureClick(button=3)
+        menu.connect("pressed", lambda _g, _n, x, y: self.show_menu(x, y))
+        self.view.add_controller(menu)
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", self.on_key)
+        self.view.add_controller(keys)
+        # Scrolling up means the user is reading, so stop jumping to the end.
+        scroll = Gtk.EventControllerScroll(flags=Gtk.EventControllerScrollFlags.VERTICAL)
+        scroll.connect("scroll", lambda _c, _dx, dy: dy < 0 and self.follow.set_active(False))
+        self.view.add_controller(scroll)
+        self.scroller = Gtk.ScrolledWindow(child=self.view, vexpand=True)
+        outer.append(self.scroller)
+
+        self.details = label(css="log")
+        self.details.set_selectable(True)
+        self.details.set_wrap(True)
+        self.details.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        self.details.set_margin_start(8)
+        self.details.set_margin_end(8)
+        self.details.set_visible(False)
+        outer.append(self.details)
+        self.status = label(css="dim-label")
+        self.status.set_margin_start(8)
+        self.status.set_margin_bottom(4)
+        self.status.set_margin_top(4)
+        outer.append(self.status)
+
+    def factory(self, value):
+        factory = Gtk.SignalListItemFactory()
+
+        def setup(_factory, item):
+            text = label()
+            text.set_ellipsize(Pango.EllipsizeMode.END)
+            item.set_child(text)
+
+        def bind(_factory, item):
+            line = item.get_item().line
+            text = item.get_child()
+            text.set_label(value(line))
+            classes = ["log", f"lvl-{line.level}"]
+            if line.crash:
+                classes.append("crash")
+            text.set_css_classes(classes)
+
+        factory.connect("setup", setup)
+        factory.connect("bind", bind)
+        return factory
+
+    def selected_lines(self):
+        found = []
+        selected = self.selection.get_selection()
+        for index in range(selected.get_size()):
+            item = self.filtered.get_item(selected.get_nth(index))
+            if item:
+                found.append(item.line)
+        return found
+
+    def copy_selected(self):
+        lines = self.selected_lines()
+        if lines:
+            self.get_clipboard().set("\n".join(line.text() for line in lines) + "\n")
+
+    def on_key(self, _controller, keyval, _code, state):
+        if state & Gdk.ModifierType.CONTROL_MASK and keyval in (Gdk.KEY_c, Gdk.KEY_C):
+            self.copy_selected()
+            return True
+        return False
+
+    def show_menu(self, x, y):
+        lines = self.selected_lines()
+        if not lines:
+            return
+        popover = Gtk.Popover(has_arrow=False)
+        popover.set_parent(self.view)
+        rect = Gdk.Rectangle()
+        rect.x, rect.y, rect.width, rect.height = int(x), int(y), 1, 1
+        popover.set_pointing_to(rect)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        actions = [(f"Copy {len(lines)} line" + ("s" if len(lines) > 1 else ""),
+                    self.copy_selected)]
+        app = self.apps.app(lines[0].pid)
+        if app and app != self.filter.app:
+            actions.append((f"Show only {app}", lambda: self.select_app(app)))
+        actions.append((f"Search for tag {lines[0].tag}",
+                        lambda: self.search.set_text(lines[0].tag)))
+        for title, function in actions:
+            button = Gtk.Button(label=title)
+            button.add_css_class("flat")
+            button.get_child().set_xalign(0)
+            button.connect("clicked", lambda _b, f=function: (popover.popdown(), f()))
+            box.append(button)
+        popover.set_child(box)
+        popover.connect("closed", lambda p: GLib.idle_add(p.unparent))
+        popover.popup()
+
+    def show_details(self):
+        lines = self.selected_lines()
+        self.details.set_visible(len(lines) == 1)
+        if len(lines) == 1:
+            line = lines[0]
+            who = self.apps.name(line.pid)
+            self.details.set_label(f"{line.text()}" + (f"\n{who}" if who else ""))
+
+    def shown_text(self):
+        return "".join(self.filtered.get_item(i).line.text() + "\n"
+                       for i in range(self.filtered.get_n_items()))
+
+    def apply_filter(self):
+        self.filter.min_level = LEVELS[self.level.get_selected()]
+        self.filter.text = self.search.get_text().strip()
+        self.filter.crashes_only = self.crashes.get_active()
+        self.custom_filter.changed(Gtk.FilterChange.DIFFERENT)
+        self.update_status()
+        if self.follow.get_active():
+            self.scroll_end()
+
+    def on_app_selected(self):
+        if self.updating:
+            return
+        index = self.app_dropdown.get_selected()
+        self.filter.app = None if index == 0 else self.app_names.get_string(index)
+        self.apply_filter()
+
+    def select_app(self, app):
+        names = [self.app_names.get_string(i) for i in range(self.app_names.get_n_items())]
+        if app in names:
+            self.app_dropdown.set_selected(names.index(app))
+
+    def update_apps(self):
+        names = ["All apps"] + self.apps.apps()
+        if self.filter.app and self.filter.app not in names:
+            names.append(self.filter.app)
+        current = [self.app_names.get_string(i) for i in range(self.app_names.get_n_items())]
+        if names == current:
+            return
+        self.updating = True
+        self.app_names.splice(0, len(current), names)
+        self.app_dropdown.set_selected(names.index(self.filter.app) if self.filter.app else 0)
+        self.updating = False
+
+    def update_status(self):
+        total, shown = self.store.get_n_items(), self.filtered.get_n_items()
+        device = next((d.label for d in self.devices if d.serial == self.serial), None)
+        parts = [f"{total:,} lines" + (f", {shown:,} shown" if shown != total else "")]
+        if self.held:
+            parts.append(f"{len(self.held):,} waiting while paused")
+        parts.append(self.connection or (f"Reading {device}" if device else ""))
+        self.status.set_label(" · ".join(p for p in parts if p))
+
+    def scroll_end(self):
+        def go():
+            count = self.filtered.get_n_items()
+            # ColumnView.scroll_to is GTK 4.12+.
+            if count and hasattr(self.view, "scroll_to"):
+                self.view.scroll_to(count - 1, None, Gtk.ListScrollFlags.NONE, None)
+            else:
+                adjustment = self.scroller.get_vadjustment()
+                adjustment.set_value(adjustment.get_upper() - adjustment.get_page_size())
+            return False
+
+        GLib.idle_add(go)
+
+    def on_pause(self):
+        if not self.pause.get_active() and self.held:
+            self.add_lines(self.held)
+            self.held = []
+        self.update_status()
+
+    def add_lines(self, lines):
+        if len(lines) > MAX_LINES:
+            lines = lines[-MAX_LINES:]
+        overflow = self.store.get_n_items() + len(lines) - MAX_LINES
+        if overflow > 0:
+            # Trimmed in chunks; removing one line per new line would be slow.
+            self.store.splice(0, min(self.store.get_n_items(), overflow + TRIM), [])
+        self.store.splice(self.store.get_n_items(), 0, [LogItem(line) for line in lines])
+        if self.follow.get_active():
+            self.scroll_end()
+
+    def drain(self):
+        lines, unknown = [], False
+        while len(lines) < DRAIN_BATCH:
+            try:
+                stream_id, line = self.lines.get_nowait()
+            except queue.Empty:
+                break
+            if stream_id != self.stream_id:
+                continue
+            if line is None:
+                self.on_stream_ended()
+                continue
+            lines.append(line)
+            unknown = unknown or line.pid not in self.apps.by_pid
+        if lines:
+            if self.pause.get_active():
+                self.held = (self.held + lines)[-MAX_LINES:]
+            else:
+                self.add_lines(lines)
+        # A new pid asks for ps early, but at most once a second.
+        now = time.monotonic()
+        if now >= self.ps_due or (unknown and now >= self.ps_due - PS_SECONDS + 1):
+            self.refresh_processes()
+        if lines or unknown:
+            self.update_status()
+        return True
+
+    def run_async(self, work, done):
+        def thread():
+            try:
+                result, error = work(), None
+            except AdbError as caught:
+                result, error = None, caught
+            GLib.idle_add(lambda: done(result, error) and False)
+
+        threading.Thread(target=thread, daemon=True).start()
+
+    def refresh_processes(self):
+        if self.ps_busy or not self.serial:
+            return
+        self.ps_busy = True
+        self.ps_due = time.monotonic() + PS_SECONDS
+        serial = self.serial
+
+        def done(processes, _error):
+            self.ps_busy = False
+            if processes and serial == self.serial and self.apps.update(processes):
+                self.update_apps()
+                # Lines that arrived before their pid was known can now match an app filter.
+                if self.filter.app or self.filter.text:
+                    self.custom_filter.changed(Gtk.FilterChange.DIFFERENT)
+
+        self.run_async(lambda: self.adb.processes(serial), done)
+
+    def poll_devices(self):
+        def done(devices, error):
+            if isinstance(error, AdbNotFound):
+                self.connection = "adb was not found. Install Android platform-tools."
+            elif error:
+                self.connection = f"adb failed: {error}"
+            self.devices = [d for d in devices or [] if d.state == "device"]
+            names = [d.label for d in self.devices] or ["No device"]
+            current = [self.device_names.get_string(i)
+                       for i in range(self.device_names.get_n_items())]
+            if names != current:
+                self.updating = True
+                self.device_names.splice(0, len(current), names)
+                serials = [d.serial for d in self.devices]
+                self.device_dropdown.set_selected(
+                    serials.index(self.serial) if self.serial in serials else 0)
+                self.updating = False
+                self.on_device_selected()
+            if not self.devices:
+                if not error:
+                    self.connection = "No device. Plug in a phone with USB debugging enabled."
+                self.stop_stream()
+                self.serial = None
+            elif self.stream is None:
+                self.start_stream()
+            self.update_status()
+
+        self.run_async(self.adb.devices, done)
+        return True
+
+    def on_device_selected(self):
+        if self.updating:
+            return
+        index = self.device_dropdown.get_selected()
+        serial = self.devices[index].serial if index < len(self.devices) else None
+        if serial and serial != self.serial:
+            self.serial = serial
+            self.apps = AppMap()
+            self.store.remove_all()
+            self.held = []
+            self.update_apps()
+            self.start_stream()
+
+    def start_stream(self):
+        self.stop_stream()
+        if not self.serial:
+            return
+        self.stream_id += 1
+        stream_id = self.stream_id
+        try:
+            self.stream = self.adb.logcat(self.serial)
+        except AdbError as error:
+            self.connection = f"Could not start logcat: {error}"
+            return
+        self.connection = ""
+        process = self.stream
+
+        def read():
+            for text in process.stdout:
+                line = parse_line(text)
+                if line:
+                    self.lines.put((stream_id, line))
+            self.lines.put((stream_id, None))
+
+        threading.Thread(target=read, daemon=True).start()
+        self.refresh_processes()
+
+    def stop_stream(self):
+        if self.stream:
+            self.stream.terminate()
+            self.stream = None
+        self.stream_id += 1
+
+    def on_stream_ended(self):
+        # Usually a disconnect; the device poll starts a new stream once it is back.
+        self.stream = None
+        self.connection = "Log stream ended, reconnecting…"
+        self.update_status()
+
+
+def main(argv):
+    base = Adw.Application if Adw else Gtk.Application
+    app = base(application_id="local.droidlog", flags=Gio.ApplicationFlags.NON_UNIQUE)
+    app.connect("activate", lambda a: Window(a, Adb()).present())
+    return app.run(argv)
