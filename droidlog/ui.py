@@ -41,6 +41,14 @@ class LogItem(GObject.Object):
         self.line = line
 
 
+def descendants(widget):
+    child = widget.get_first_child()
+    while child:
+        yield child
+        yield from descendants(child)
+        child = child.get_next_sibling()
+
+
 def label(text="", css=None, xalign=0):
     widget = Gtk.Label(label=text, xalign=xalign)
     if css:
@@ -136,6 +144,15 @@ class Window(Gtk.ApplicationWindow):
         self.app_dropdown.set_expression(
             Gtk.PropertyExpression.new(Gtk.StringObject, None, "string"))
         self.app_dropdown.connect("notify::selected", lambda *_: self.on_app_selected())
+        self.app_popup = next(
+            (w for w in descendants(self.app_dropdown) if isinstance(w, Gtk.Popover)), None)
+        for widget in descendants(self.app_popup) if self.app_popup else ():
+            if isinstance(widget, Gtk.ScrolledWindow):
+                # Otherwise the popup resizes to the widest row on screen while scrolling.
+                widget.set_propagate_natural_width(False)
+                widget.set_min_content_width(420)
+        if self.app_popup:
+            self.app_popup.connect("notify::visible", lambda *_: self.update_apps())
         bar.append(self.app_dropdown)
         self.level = Gtk.DropDown.new_from_strings(
             [f"{LEVEL_NAMES[level]} and up" if level != "F" else "Fatal only"
@@ -310,6 +327,9 @@ class Window(Gtk.ApplicationWindow):
             self.app_dropdown.set_selected(self.app_choices.index(app))
 
     def update_apps(self):
+        # Changing the list under an open popup throws its scroll position away.
+        if self.app_popup and self.app_popup.get_visible():
+            return
         running, stopped = self.apps.apps()
         if self.filter.app and self.filter.app not in running + stopped:
             stopped.append(self.filter.app)
