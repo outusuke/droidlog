@@ -8,9 +8,6 @@ from pathlib import Path
 
 from . import parsers
 
-# Recent lines shown when a stream starts, before new ones arrive.
-BACKLOG = 2000
-
 
 class AdbError(Exception):
     pass
@@ -73,9 +70,24 @@ class Adb:
     def processes(self, serial):
         return parsers.parse_ps(self.shell(serial, "ps", "-A", "-o", parsers.PS_COLUMNS))
 
-    def logcat(self, serial):
-        """A running `adb logcat`; read lines from its stdout and terminate() it when done."""
+    def sdk_version(self, serial):
+        text = self.shell(serial, "getprop", "ro.build.version.sdk").strip()
+        return int(text) if text.isdigit() else None
+
+    def packages(self, serial):
+        try:
+            return parsers.parse_packages(self.shell(serial, "pm", "list", "packages", "-U"))
+        except AdbError:
+            return parsers.parse_packages(
+                self.shell(serial, "cmd", "package", "list", "packages", "-U"))
+
+    def logcat(self, serial, with_uid=True):
+        """A running `adb logcat`; read lines from its stdout and terminate() it when done.
+
+        It starts with everything still in the phone's log buffer, then follows new lines.
+        """
+        modifiers = ["-v", "uid"] if with_uid else []
         return subprocess.Popen(
-            [self.executable(), "-s", serial, "logcat", "-v", "threadtime", "-T", str(BACKLOG)],
+            [self.executable(), "-s", serial, "logcat", "-v", "threadtime", *modifiers],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
             text=True, errors="replace", bufsize=1)

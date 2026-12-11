@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 
-from .parsers import LEVELS
+from .parsers import LEVELS, uid_owner
 
 
 class AppMap:
@@ -10,25 +10,51 @@ class AppMap:
 
     def __init__(self):
         self.by_pid = {}
+        self.running = set()
+        self.installed = {}  # package -> uid
+        self.uid_packages = {}
 
     def update(self, processes):
         changed = False
+        self.running = {p.app for p in processes if p.app}
         for process in processes:
+            if process.app and process.uid is not None:
+                self.uid_packages.setdefault(process.uid, set()).add(process.app)
             value = (process.app, process.name)
             if self.by_pid.get(process.pid) != value:
                 self.by_pid[process.pid] = value
                 changed = True
         return changed
 
+    def set_installed(self, packages):
+        self.installed = dict(packages)
+        for package, uid in packages.items():
+            self.uid_packages.setdefault(uid, set()).add(package)
+
+    def owner(self, uid):
+        # Below 10000 are system uids that many packages and daemons share.
+        if uid is None or uid < 10000:
+            return None
+        return uid_owner(self.uid_packages.get(uid, ()))
+
     def app(self, pid):
         return self.by_pid.get(pid, (None, None))[0]
 
-    def name(self, pid):
-        app, name = self.by_pid.get(pid, (None, None))
-        return app or name
+    def app_of(self, line):
+        # The pid is exact while it is known; the uid also covers processes that already exited.
+        app = self.app(line.pid)
+        if app is None and line.pid not in self.by_pid and line.uid is not None:
+            app = self.owner(line.uid)
+        return app
+
+    def name(self, line):
+        known = self.by_pid.get(line.pid)
+        return (known and (known[0] or known[1])) or self.app_of(line)
 
     def apps(self):
-        return sorted({app for app, _ in self.by_pid.values() if app})
+        """Running apps first, then installed ones that are not running."""
+        running = sorted(self.running)
+        return running, sorted(set(self.installed) - self.running)
 
 
 @dataclass
@@ -43,11 +69,11 @@ class Filter:
             return False
         if self.crashes_only and not line.crash:
             return False
-        if self.app and apps.app(line.pid) != self.app:
+        if self.app and apps.app_of(line) != self.app:
             return False
         if not self.text:
             return True
-        haystack = f"{line.tag}\n{line.message}\n{apps.name(line.pid) or ''}".lower()
+        haystack = f"{line.tag}\n{line.message}\n{apps.name(line) or ''}".lower()
         # Words must all appear; a leading "-" excludes a word instead.
         for word in self.text.lower().split():
             if word.startswith("-") and len(word) > 1:

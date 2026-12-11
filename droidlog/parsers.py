@@ -16,6 +16,7 @@ class LogLine:
     level: str
     tag: str
     message: str
+    uid: int | None = None
 
     @property
     def crash(self):
@@ -29,8 +30,9 @@ class LogLine:
         return f"{self.time} {self.pid:5} {self.tid:5} {self.level} {self.tag}: {self.message}"
 
 
-_LINE = re.compile(r"(\d\d-\d\d \d\d:\d\d:\d\d\.\d+)\s+(\d+)\s+(\d+)\s+([VDIWEFA])\s+(.*?)\s*:"
-                   r"(?: (.*))?$")
+# With -v uid, logcat puts "10300:" (or a short user name like "root:") before the pid.
+_LINE = re.compile(r"(\d\d-\d\d \d\d:\d\d:\d\d\.\d+)\s+(?:(\S+):\s*)?(\d+)\s+(\d+)\s+"
+                   r"([VDIWEFA])\s+(.*?)\s*:(?: (.*))?$")
 
 
 def parse_line(text):
@@ -39,8 +41,14 @@ def parse_line(text):
     if not match:
         return None
     # "A" is assert, which Android shows as fatal.
-    level = "F" if match[4] == "A" else match[4]
-    return LogLine(match[1], int(match[2]), int(match[3]), level, match[5], match[6] or "")
+    level = "F" if match[5] == "A" else match[5]
+    uid = int(match[2]) if match[2] and match[2].isdigit() else None
+    return LogLine(match[1], int(match[3]), int(match[4]), level, match[6], match[7] or "", uid)
+
+
+def parse_packages(text):
+    """`pm list packages -U` → {package: uid}."""
+    return {m[1]: int(m[2]) for m in re.finditer(r"^package:(\S+) uid:(\d+)", text, re.M)}
 
 
 @dataclass
@@ -84,9 +92,10 @@ class Process:
     pid: int
     name: str
     app: str | None  # package, also for native processes an app started (Termux's python)
+    uid: int | None = None
 
 
-def _uid_owner(packages):
+def uid_owner(packages):
     # Plugins like com.termux.api share their app's uid; the base package owns the natives.
     base = min(packages, key=len, default=None)
     if base and all(p == base or p.startswith(base + ".") for p in packages):
@@ -114,6 +123,6 @@ def parse_ps(text):
         app = packages.get(pid)
         # Below 10000 are system uids that many packages share.
         if app is None and uid >= 10000:
-            app = _uid_owner(uids.get(uid, ()))
-        processes.append(Process(pid, args.split()[0].rsplit("/", 1)[-1], app))
+            app = uid_owner(uids.get(uid, ()))
+        processes.append(Process(pid, args.split()[0].rsplit("/", 1)[-1], app, uid))
     return processes

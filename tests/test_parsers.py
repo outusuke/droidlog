@@ -54,3 +54,17 @@ def test_ps_maps_native_processes_to_the_app_that_runs_them():
     assert apps[20193] == ("dev.hacore.android:ha", "dev.hacore.android")
     assert apps[867] == ("android.hardware.x", None)
     assert 2 not in apps and 900 not in apps
+
+
+def test_uid_column_from_logcat_v_uid():
+    app = p.parse_line("12-11 09:28:00.123 10300: 11473 11480 I hass: up")
+    system = p.parse_line("12-11 09:28:00.123  root:   812   812 I lmkd: reaping")
+    assert (app.uid, app.pid, app.tid, app.tag) == (10300, 11473, 11480, "hass")
+    assert (system.uid, system.pid) == (None, 812)
+
+
+def test_installed_packages():
+    text = ("package:com.termux uid:10300\npackage:com.termux.api uid:10300\n"
+            "package:android uid:1000\n")
+    assert p.parse_packages(text) == {"com.termux": 10300, "com.termux.api": 10300,
+                                      "android": 1000}

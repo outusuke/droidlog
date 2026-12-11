@@ -96,6 +96,10 @@ class Window(Gtk.ApplicationWindow):
         self.ps_busy = False
         self.updating = False
         self.connection = ""
+        self.app_choices = [None]
+        # Cleared if this phone's logcat rejects "-v uid" (older than Android 7).
+        self.with_uid = True
+        self.stream_lines = 0
 
         provider = Gtk.CssProvider()
         provider.load_from_data(CSS.encode())
@@ -168,7 +172,7 @@ class Window(Gtk.ApplicationWindow):
         self.view.add_css_class("data-table")
         for title, value, expand in (
                 ("Time", lambda line: line.time[6:], False),
-                ("App", lambda line: self.apps.name(line.pid) or str(line.pid), False),
+                ("App", lambda line: self.apps.name(line) or str(line.pid), False),
                 ("PID", lambda line: str(line.pid), False),
                 ("Level", lambda line: line.level, False),
                 ("Tag", lambda line: line.tag, False),
@@ -258,7 +262,7 @@ class Window(Gtk.ApplicationWindow):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         actions = [(f"Copy {len(lines)} line" + ("s" if len(lines) > 1 else ""),
                     self.copy_selected)]
-        app = self.apps.app(lines[0].pid)
+        app = self.apps.app_of(lines[0])
         if app and app != self.filter.app:
             actions.append((f"Show only {app}", lambda: self.select_app(app)))
         actions.append((f"Search for tag {lines[0].tag}",
@@ -278,7 +282,7 @@ class Window(Gtk.ApplicationWindow):
         self.details.set_visible(len(lines) == 1)
         if len(lines) == 1:
             line = lines[0]
-            who = self.apps.name(line.pid)
+            who = self.apps.name(line)
             self.details.set_label(f"{line.text()}" + (f"\n{who}" if who else ""))
 
     def shown_text(self):
@@ -298,24 +302,26 @@ class Window(Gtk.ApplicationWindow):
         if self.updating:
             return
         index = self.app_dropdown.get_selected()
-        self.filter.app = None if index == 0 else self.app_names.get_string(index)
+        self.filter.app = self.app_choices[index] if index < len(self.app_choices) else None
         self.apply_filter()
 
     def select_app(self, app):
-        names = [self.app_names.get_string(i) for i in range(self.app_names.get_n_items())]
-        if app in names:
-            self.app_dropdown.set_selected(names.index(app))
+        if app in self.app_choices:
+            self.app_dropdown.set_selected(self.app_choices.index(app))
 
     def update_apps(self):
-        names = ["All apps"] + self.apps.apps()
-        if self.filter.app and self.filter.app not in names:
-            names.append(self.filter.app)
+        running, stopped = self.apps.apps()
+        if self.filter.app and self.filter.app not in running + stopped:
+            stopped.append(self.filter.app)
+        choices = [None] + running + stopped
+        names = (["All apps"] + running + [f"{app} (not running)" for app in stopped])
         current = [self.app_names.get_string(i) for i in range(self.app_names.get_n_items())]
         if names == current:
             return
         self.updating = True
+        self.app_choices = choices
         self.app_names.splice(0, len(current), names)
-        self.app_dropdown.set_selected(names.index(self.filter.app) if self.filter.app else 0)
+        self.app_dropdown.set_selected(choices.index(self.filter.app))
         self.updating = False
 
     def update_status(self):
@@ -370,6 +376,7 @@ class Window(Gtk.ApplicationWindow):
                 self.on_stream_ended()
                 continue
             lines.append(line)
+            self.stream_lines += 1
             unknown = unknown or line.pid not in self.apps.by_pid
         if lines:
             if self.pause.get_active():
@@ -448,6 +455,7 @@ class Window(Gtk.ApplicationWindow):
         serial = self.devices[index].serial if index < len(self.devices) else None
         if serial and serial != self.serial:
             self.serial = serial
+            self.with_uid = True
             self.apps = AppMap()
             self.store.remove_all()
             self.held = []
@@ -460,8 +468,9 @@ class Window(Gtk.ApplicationWindow):
             return
         self.stream_id += 1
         stream_id = self.stream_id
+        self.stream_lines = 0
         try:
-            self.stream = self.adb.logcat(self.serial)
+            self.stream = self.adb.logcat(self.serial, self.with_uid)
         except AdbError as error:
             self.connection = f"Could not start logcat: {error}"
             return
@@ -477,6 +486,19 @@ class Window(Gtk.ApplicationWindow):
 
         threading.Thread(target=read, daemon=True).start()
         self.refresh_processes()
+        self.refresh_packages()
+
+    def refresh_packages(self):
+        serial = self.serial
+
+        def done(packages, _error):
+            if packages and serial == self.serial:
+                self.apps.set_installed(packages)
+                self.update_apps()
+                if self.filter.app:
+                    self.custom_filter.changed(Gtk.FilterChange.DIFFERENT)
+
+        self.run_async(lambda: self.adb.packages(serial), done)
 
     def stop_stream(self):
         if self.stream:
@@ -486,6 +508,8 @@ class Window(Gtk.ApplicationWindow):
 
     def on_stream_ended(self):
         # Usually a disconnect; the device poll starts a new stream once it is back.
+        if self.with_uid and not self.stream_lines:
+            self.with_uid = False
         self.stream = None
         self.connection = "Log stream ended, reconnecting…"
         self.update_status()
