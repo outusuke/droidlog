@@ -57,3 +57,7 @@ shows up in the device menu.
 ## Tests
 
     python3 -m pytest
+
+## License
+
+GPL-3.0-or-later. See [LICENSE](LICENSE).

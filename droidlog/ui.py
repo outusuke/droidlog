@@ -13,11 +13,13 @@ try:
 except (ValueError, ImportError):
     Adw = None
 
+from . import __version__  # noqa: E402
 from .adb import Adb, AdbError, AdbNotFound  # noqa: E402
 from .expression import ExpressionError, compile_expression, quote  # noqa: E402
 from .model import AppMap, Filter  # noqa: E402
 from .parsers import LEVEL_NAMES, LEVELS, parse_line  # noqa: E402
 
+WEBSITE = "https://github.com/outusuke/droidlog"
 MAX_LINES = 50000
 TRIM = 5000
 DRAIN_MS = 100
@@ -104,6 +106,18 @@ def save_text(window, text):
     chooser.show()
 
 
+def show_about(parent):
+    details = dict(version=__version__, website=WEBSITE, license_type=Gtk.License.GPL_3_0,
+                   copyright="© 2026 outusuke")
+    # Adw.AboutDialog needs libadwaita 1.5; anything older falls back to GTK's own.
+    if Adw and hasattr(Adw, "AboutDialog"):
+        Adw.AboutDialog(application_name="Droid Log", developer_name="outusuke",
+                        issue_url=WEBSITE + "/issues", **details).present(parent)
+    else:
+        Gtk.AboutDialog(transient_for=parent, modal=True, program_name="Droid Log",
+                        authors=["outusuke"], **details).present()
+
+
 class Window(Gtk.ApplicationWindow):
     def __init__(self, app, adb):
         super().__init__(application=app, title="Droid Log", default_width=1200,
@@ -150,6 +164,13 @@ class Window(Gtk.ApplicationWindow):
                                       "they are kept and added on resume")
         self.pause.connect("toggled", lambda *_: self.on_pause())
         header.pack_end(self.pause)
+        menu = Gio.Menu()
+        menu.append("About Droid Log", "win.about")
+        header.pack_end(Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu,
+                                       tooltip_text="Menu"))
+        about = Gio.SimpleAction.new("about", None)
+        about.connect("activate", lambda *_: show_about(self))
+        self.add_action(about)
 
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self.set_child(outer)
